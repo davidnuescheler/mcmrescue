@@ -20,6 +20,7 @@ const ui = {};
 const zoom = new Map();
 const removed = new Set();
 const dirtyCaption = new Map();
+const dirtySeq = new Map();
 let dirtyName = null;
 let viewToken = 0;
 let seqClock = Date.now();
@@ -150,6 +151,7 @@ function enqueue(task) {
 }
 
 function imageFromEvent(event) {
+  if (typeof event.image === 'string' && /^https?:\/\//i.test(event.image)) return event.image;
   let images = event.images;
   if (!images) return '';
   if (typeof images === 'string') {
@@ -204,7 +206,9 @@ function replaySlides(events) {
       if (!prev) order.push(id);
       map.set(id, {
         id,
-        seq: Number(event.seq) || prev?.seq || Date.parse(event.timeStamp || event.ts || '') || 0,
+        seq: dirtySeq.has(id)
+          ? dirtySeq.get(id)
+          : (Number(event.seq) || prev?.seq || Date.parse(event.timeStamp || event.ts || '') || 0),
         caption: dirtyCaption.has(id) ? dirtyCaption.get(id) : (event.caption || ''),
         url: imageFromEvent(event) || prev?.url || '',
         localUrl: prev?.localUrl || '',
@@ -212,6 +216,9 @@ function replaySlides(events) {
         pending: false,
         failed: false,
       });
+    } else if (event.op === 'moved' && map.has(id) && !dirtySeq.has(id)) {
+      const seq = Number(event.seq);
+      if (Number.isFinite(seq)) map.get(id).seq = seq;
     } else if (event.op === 'caption' && map.has(id)) {
       map.get(id).caption = dirtyCaption.has(id) ? dirtyCaption.get(id) : (event.caption || '');
     } else if (event.op === 'removed') {
@@ -253,11 +260,6 @@ function formatCount(n) {
   if (n === 0) return 'Empty';
   if (n === 1) return '1 slide';
   return `${n} slides`;
-}
-
-function showIndex() {
-  history.pushState({}, '', pageUrl(null));
-  boot();
 }
 
 async function boot() {
@@ -566,7 +568,7 @@ function renderSlide(slide) {
     slide.pending = true;
     node.classList.remove('failed');
     node.classList.add('pending');
-    enqueue(() => uploadSlide(slide, slide.deckId || state.deckId));
+    enqueue(() => publishSlide(slide, slide.deckId || state.deckId));
   });
   const node = el('section', {
     class: `slide${slide.pending ? ' pending' : ''}${slide.failed ? ' failed' : ''}`,
@@ -588,23 +590,81 @@ function renderSlide(slide) {
   return node;
 }
 
-function insertSlide(slide) {
+function insertSlide(slide, beforeId) {
   const node = renderSlide(slide);
-  const ghost = ui.track.querySelector('[data-ghost]');
-  ui.track.insertBefore(node, ghost);
+  const before = beforeId ? slideNode(beforeId) : ui.track.querySelector('[data-ghost]');
+  ui.track.insertBefore(node, before);
   sizeSlides();
   return node;
+}
+
+function rememberSeq(slide, seq, deckId) {
+  if (slide.seq === seq) return;
+  slide.seq = seq;
+  if (slide.pending || slide.failed) return;
+  dirtySeq.set(slide.id, seq);
+  const id = slide.id;
+  enqueue(async () => {
+    try {
+      await post(deckUrl(deckId), { op: 'moved', id, seq });
+      if (dirtySeq.get(id) === seq) dirtySeq.delete(id);
+    } catch {
+      showNotice('Couldn’t save order.');
+    }
+  });
+}
+
+function seqsAfter(insertAt, count, deckId) {
+  const prev = state.slides[insertAt - 1];
+  const next = state.slides[insertAt];
+  const lo = prev ? Number(prev.seq) : null;
+  const hi = next ? Number(next.seq) : null;
+  const between = (floor, ceiling) => {
+    const room = ceiling - floor - 1;
+    if (room < count) return null;
+    const step = (ceiling - floor) / (count + 1);
+    const seqs = [];
+    for (let i = 1; i <= count; i += 1) seqs.push(Math.round(floor + step * i));
+    const fits = seqs.every((seq, i) => seq > (i ? seqs[i - 1] : floor) && seq < ceiling);
+    return fits ? seqs : null;
+  };
+  if (hi == null) return Array.from({ length: count }, () => nextSeq());
+  const fitted = lo == null ? between(hi - (count + 1) * 1000, hi) : between(lo, hi);
+  if (fitted) return fitted;
+
+  const seqs = [];
+  let n = 1000;
+  state.slides.forEach((slide, index) => {
+    if (index === insertAt) {
+      for (let i = 0; i < count; i += 1) {
+        seqs.push(n);
+        n += 1000;
+      }
+    }
+    rememberSeq(slide, n, deckId);
+    n += 1000;
+  });
+  if (insertAt >= state.slides.length) {
+    for (let i = 0; i < count; i += 1) {
+      seqs.push(n);
+      n += 1000;
+    }
+  }
+  seqs.forEach((seq) => { seqClock = Math.max(seqClock, seq); });
+  return seqs;
 }
 
 function addFiles(files) {
   const images = [...files].filter((file) => file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|avif|heic|heif|bmp)$/i.test(file.name));
   if (!images.length || !state.deckId) return;
   const deckId = state.deckId;
-  const start = state.slides.length;
-  images.forEach((file) => {
+  const insertAt = Math.min(state.index + 1, state.slides.length);
+  const beforeId = state.slides[insertAt]?.id || '';
+  const seqs = seqsAfter(insertAt, images.length, deckId);
+  images.forEach((file, i) => {
     const slide = {
       id: generateId(),
-      seq: nextSeq(),
+      seq: seqs[i],
       caption: '',
       url: '',
       localUrl: URL.createObjectURL(file),
@@ -613,15 +673,39 @@ function addFiles(files) {
       pending: true,
       failed: false,
     };
-    state.slides.push(slide);
-    insertSlide(slide);
+    state.slides.splice(insertAt + i, 0, slide);
+    insertSlide(slide, beforeId);
     enqueue(() => uploadSlide(slide, deckId));
   });
   hideCaption();
-  state.index = start;
+  state.index = insertAt;
   state.drag = 0;
   layoutTrack(true);
   updateChrome();
+}
+
+async function publishSlide(slide, deckId) {
+  if (slide.file) return uploadSlide(slide, deckId);
+  if (!slide.url || !deckId) return;
+  try {
+    await post(deckUrl(deckId), {
+      op: 'slide',
+      id: slide.id,
+      seq: slide.seq,
+      caption: slide.caption || '',
+      image: slide.url,
+    });
+    slide.pending = false;
+    slide.failed = false;
+    slideNode(slide.id)?.classList.remove('pending', 'failed');
+  } catch {
+    slide.pending = false;
+    slide.failed = true;
+    const node = slideNode(slide.id);
+    node?.classList.remove('pending');
+    node?.classList.add('failed');
+    showNotice('Couldn’t paste slide.');
+  }
 }
 
 async function uploadSlide(slide, deckId) {
@@ -681,12 +765,12 @@ function saveCaption(slide, raw) {
   });
 }
 
-function removeSlide(id) {
+function removeSlide(id, { keepLocal = false } = {}) {
   removed.add(id);
   const index = state.slides.findIndex((slide) => slide.id === id);
-  if (index < 0) return;
+  if (index < 0) return null;
   const [slide] = state.slides.splice(index, 1);
-  if (slide?.localUrl) URL.revokeObjectURL(slide.localUrl);
+  if (!keepLocal && slide?.localUrl) URL.revokeObjectURL(slide.localUrl);
   slideNode(id)?.remove();
   if (state.index > index) state.index -= 1;
   if (state.index > state.slides.length) state.index = state.slides.length;
@@ -694,14 +778,65 @@ function removeSlide(id) {
   hideCaption();
   layoutTrack(true);
   updateChrome();
+  const deckId = state.deckId;
   enqueue(async () => {
     try {
-      await post(deckUrl(state.deckId), { op: 'removed', id });
+      await post(deckUrl(deckId), { op: 'removed', id });
       removed.delete(id);
     } catch {
       showNotice('Couldn’t remove slide.');
     }
   });
+  return slide;
+}
+
+let clip = null;
+let ignoreImagePaste = false;
+
+function cutSlide() {
+  const slide = currentSlide();
+  if (!slide) return;
+  const url = slide.url || '';
+  const file = slide.file || null;
+  const localUrl = (!url && slide.localUrl) ? slide.localUrl : '';
+  if (!url && !file && !localUrl) return;
+  clip = {
+    url,
+    caption: slide.caption || '',
+    file,
+    localUrl,
+  };
+  removeSlide(slide.id, { keepLocal: !!localUrl });
+}
+
+function pasteClip() {
+  if (!clip) return;
+  if (!state.deckId) createDeck();
+  if (!state.deckId) return;
+  const deckId = state.deckId;
+  const source = clip;
+  const insertAt = Math.min(state.index + 1, state.slides.length);
+  const beforeId = state.slides[insertAt]?.id || '';
+  const seqs = seqsAfter(insertAt, 1, deckId);
+  const slide = {
+    id: generateId(),
+    seq: seqs[0],
+    caption: source.caption || '',
+    url: source.url || '',
+    localUrl: source.url ? '' : (source.localUrl || ''),
+    file: source.url ? null : (source.file || null),
+    deckId,
+    pending: !source.url && !!source.file,
+    failed: false,
+  };
+  state.slides.splice(insertAt, 0, slide);
+  insertSlide(slide, beforeId);
+  enqueue(() => publishSlide(slide, deckId));
+  hideCaption();
+  state.index = insertAt;
+  state.drag = 0;
+  layoutTrack(true);
+  updateChrome();
 }
 
 function rename(raw) {
@@ -843,12 +978,6 @@ function updateChrome() {
   document.title = state.deckId ? `${state.name || 'Untitled'} — Inspodreams` : 'Inspodreams';
 }
 
-function setLift(y, animate) {
-  if (!ui.deck) return;
-  ui.deck.style.transition = animate ? 'transform 0.28s cubic-bezier(.22,1,.36,1)' : 'none';
-  ui.deck.style.transform = y ? `translateY(${y}px)` : '';
-}
-
 function sizeSlides() {
   const width = ui.stage?.clientWidth || window.innerWidth;
   [...ui.track.children].forEach((node) => {
@@ -979,12 +1108,7 @@ function bindStage(stage) {
       captionTimer = 0;
       lastTap = 0;
     }
-    if (swipe.lock === 'v') {
-      setLift(swipe.dy < 0 ? swipe.dy : swipe.dy * 0.15, false);
-      return;
-    }
     if (swipe.lock !== 'h') return;
-    setLift(0, false);
     let drag = swipe.dx;
     const max = state.slides.length;
     if ((state.index === 0 && drag > 0) || (state.index === max && drag < 0)) drag *= 0.32;
@@ -1002,19 +1126,6 @@ function bindStage(stage) {
     const info = swipe;
     swipe = null;
     const moved = Math.hypot(info.dx, info.dy);
-    if (!isZoomed() && info.lock === 'v') {
-      clearTimeout(captionTimer);
-      captionTimer = 0;
-      lastTap = 0;
-      if (info.dy < -56) {
-        const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        setLift(reduced ? 0 : -window.innerHeight, !reduced);
-        window.setTimeout(() => { if (state.deckId) showIndex(); }, reduced ? 0 : 180);
-        return;
-      }
-      setLift(0, true);
-      return;
-    }
     if (!isZoomed() && info.lock === 'h' && Math.abs(info.dx) > 48) {
       clearTimeout(captionTimer);
       captionTimer = 0;
@@ -1127,11 +1238,20 @@ async function refreshQuiet() {
 }
 
 document.addEventListener('paste', (event) => {
+  if (ignoreImagePaste) {
+    event.preventDefault();
+    return;
+  }
   const files = imageFiles(event.clipboardData);
-  if (!files.length) return;
+  if (files.length) {
+    event.preventDefault();
+    if (state.deckId) addFiles(files);
+    else createDeck(files);
+    return;
+  }
+  if (!clip || event.target.isContentEditable) return;
   event.preventDefault();
-  if (state.deckId) addFiles(files);
-  else createDeck(files);
+  pasteClip();
 });
 
 document.addEventListener('dragover', (event) => {
@@ -1173,14 +1293,24 @@ document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') event.target.blur();
     return;
   }
+  const command = (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && !event.repeat;
+  const key = event.key.toLowerCase();
+  if (command && key === 'x' && state.deckId) {
+    event.preventDefault();
+    cutSlide();
+    return;
+  }
+  if (command && key === 'v' && clip) {
+    event.preventDefault();
+    ignoreImagePaste = true;
+    pasteClip();
+    setTimeout(() => { ignoreImagePaste = false; }, 0);
+    return;
+  }
   if (!state.deckId) return;
   if (event.key === 'ArrowRight') { event.preventDefault(); go(1); }
   if (event.key === 'ArrowLeft') { event.preventDefault(); go(-1); }
-  if (event.key === 'ArrowUp') { event.preventDefault(); showIndex(); }
-  if (event.key === 'Escape') {
-    if (document.querySelector('.overlay.on')) hideCaption();
-    else showIndex();
-  }
+  if (event.key === 'Escape' && document.querySelector('.overlay.on')) hideCaption();
 });
 
 window.addEventListener('popstate', () => { boot(); });

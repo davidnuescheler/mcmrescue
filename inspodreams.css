@@ -146,9 +146,18 @@ body[data-sync="error"] .mark { box-shadow: 0 0 0 2px var(--ink); }
   line-height: 1.15;
 }
 
-.ghost { cursor: pointer; }
+.meta h2[contenteditable] {
+  cursor: text;
+  outline: none;
+}
 
-.card a:hover h2 { text-decoration: underline; text-underline-offset: 3px; }
+.meta h2[contenteditable]:hover,
+.meta h2[contenteditable]:focus {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ghost { cursor: pointer; }
 
 .sub {
   display: flex;

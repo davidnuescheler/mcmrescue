@@ -22,6 +22,7 @@ const removed = new Set();
 const dirtyCaption = new Map();
 const dirtySeq = new Map();
 let dirtyName = null;
+const dirtyDeckNames = new Map();
 let viewToken = 0;
 let seqClock = Date.now();
 let chain = Promise.resolve();
@@ -328,7 +329,14 @@ function renderCards(grid, ghost) {
     const img = el('img', { alt: '', hidden: !deck.cover });
     if (deck.cover) img.src = deck.cover;
     const number = el('span', { class: 'well-num', text: String(index + 1).padStart(2, '0'), hidden: !!deck.cover });
-    const title = el('h2', { text: deck.name || 'Untitled' });
+    const title = el('h2', {
+      text: deck.name || 'Untitled',
+      contenteditable: 'plaintext-only',
+      spellcheck: 'false',
+      role: 'textbox',
+      'aria-label': 'Deck name',
+    });
+    bindDeckTitle(title, deck);
     const count = el('span', { class: 'count', text: formatCount(deck.count) });
     const remove = el('button', { class: 'remove', type: 'button', text: 'Remove' });
     remove.addEventListener('click', (event) => {
@@ -348,7 +356,6 @@ function renderCards(grid, ghost) {
     });
     const link = el('a', { href: pageUrl(deck.id) }, [
       el('div', { class: 'well' }, [img, number]),
-      el('div', { class: 'meta' }, [title]),
     ]);
     link.addEventListener('click', (event) => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -358,6 +365,7 @@ function renderCards(grid, ghost) {
     });
     const card = el('article', { class: 'card', 'data-deck': deck.id }, [
       link,
+      el('div', { class: 'meta' }, [title]),
       el('p', { class: 'sub' }, [count, remove]),
     ]);
     grid.append(card);
@@ -371,7 +379,7 @@ function paintCard(deck) {
   const number = card.querySelector('.well-num');
   const title = card.querySelector('h2');
   const count = card.querySelector('.count');
-  if (title) title.textContent = deck.name || 'Untitled';
+  if (title && document.activeElement !== title) title.textContent = deck.name || 'Untitled';
   if (count) count.textContent = formatCount(deck.count);
   if (img && deck.cover) {
     img.src = deck.cover;
@@ -392,7 +400,7 @@ async function hydrateCovers(token) {
         deck.cover = slides.find((slide) => slide.url)?.url || '';
         deck.count = slides.length;
         const name = replayName(events);
-        if (name) deck.name = name;
+        if (name && !dirtyDeckNames.has(deck.id)) deck.name = name;
         paintCard(deck);
       } catch { /* typographic card remains */ }
     }
@@ -839,23 +847,72 @@ function pasteClip() {
   updateChrome();
 }
 
-function rename(raw) {
+function bindDeckTitle(title, deck) {
+  let snapshot = deck.name || 'Untitled';
+  let timer = 0;
+  title.addEventListener('focus', () => {
+    state.editing = true;
+    snapshot = deck.name || 'Untitled';
+  });
+  title.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => saveDeckName(deck.id, title.textContent), 350);
+  });
+  title.addEventListener('blur', () => {
+    state.editing = false;
+    clearTimeout(timer);
+    saveDeckName(deck.id, title.textContent);
+  });
+  title.addEventListener('keydown', (event) => {
+    event.stopPropagation();
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      title.blur();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      title.textContent = snapshot;
+      title.blur();
+    }
+  });
+  title.addEventListener('paste', (event) => {
+    if (imageFiles(event.clipboardData).length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const text = event.clipboardData.getData('text/plain').replace(/\s+/g, ' ');
+    document.execCommand('insertText', false, text);
+  });
+}
+
+function saveDeckName(id, raw) {
+  if (!id) return;
   const next = raw.replace(/\s+/g, ' ').trim().slice(0, 80) || 'Untitled';
-  if (next === state.name && dirtyName == null) return;
-  state.name = next;
-  dirtyName = next;
-  document.title = `${next} — Inspodreams`;
-  document.querySelectorAll('.kicker-name').forEach((node) => { node.textContent = next; });
-  const id = state.deckId;
+  const deck = state.decks.find((item) => item.id === id);
+  const shown = state.deckId === id ? state.name : (deck?.name || 'Untitled');
+  if (next === shown && !dirtyDeckNames.has(id) && !(state.deckId === id && dirtyName != null)) return;
+  if (deck) deck.name = next;
+  dirtyDeckNames.set(id, next);
+  if (state.deckId === id) {
+    state.name = next;
+    dirtyName = next;
+    document.title = `${next} — Inspodreams`;
+    document.querySelectorAll('.kicker-name').forEach((node) => { node.textContent = next; });
+  }
+  const title = document.querySelector(`[data-deck="${CSS.escape(id)}"] h2`);
+  if (title && document.activeElement !== title && title.textContent !== next) title.textContent = next;
   enqueue(async () => {
     try {
       await post(INDEX, { op: 'deck_renamed', deck: id, name: next });
       await post(deckUrl(id), { op: 'renamed', name: next });
-      if (dirtyName === next) dirtyName = null;
+      if (dirtyDeckNames.get(id) === next) dirtyDeckNames.delete(id);
+      if (state.deckId === id && dirtyName === next) dirtyName = null;
     } catch {
       showNotice('Couldn’t rename deck.');
     }
   });
+}
+
+function rename(raw) {
+  saveDeckName(state.deckId, raw);
 }
 
 function slideNode(id) {
@@ -1208,12 +1265,13 @@ async function refreshQuiet() {
       const previous = new Map(state.decks.map((deck) => [deck.id, deck]));
       const decks = replayDecks(events).map((deck) => {
         const prior = previous.get(deck.id);
-        if (!prior) return deck;
-        return { ...deck, cover: prior.cover, count: prior.count };
+        const name = dirtyDeckNames.has(deck.id) ? dirtyDeckNames.get(deck.id) : deck.name;
+        if (!prior) return { ...deck, name };
+        return { ...deck, name, cover: prior.cover, count: prior.count };
       });
       const same = decks.length === state.decks.length
         && decks.every((deck, index) => deck.id === state.decks[index].id && deck.name === state.decks[index].name);
-      if (!same) {
+      if (!state.editing && !same) {
         state.decks = decks;
         const grid = document.querySelector('.grid');
         const ghost = document.querySelector('.ghost');
